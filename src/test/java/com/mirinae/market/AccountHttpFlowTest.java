@@ -7,6 +7,7 @@ import com.mirinae.market.modules.account.business.AccountView;
 import com.mirinae.market.modules.store.business.StoreService;
 import com.mirinae.market.support.HttpSessionClient;
 import com.mirinae.market.support.PostgresTestConfig;
+import com.mirinae.market.support.RedisTestConfig;
 import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.UUID;
@@ -22,7 +23,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import(PostgresTestConfig.class)
+@Import({PostgresTestConfig.class, RedisTestConfig.class})
 class AccountHttpFlowTest {
   @Value("${local.server.port}")
   private int port;
@@ -44,8 +45,8 @@ class AccountHttpFlowTest {
       assertThat(session.get("/api/seller/stores/1").statusCode()).isEqualTo(401);
       assertThat(session.get("/api/seller/stores/me").statusCode()).isEqualTo(401);
       session.refreshCsrf();
-      String oldSession = session.sessionId();
-      // 로그인 시 새 세션 쿠키에서도 같은 보안 속성이 유지되어야 한다.
+      String oldRefresh = session.refreshCookie();
+      // 가입은 자동 로그인하지 않는다.
       HttpResponse<String> signup = session.signup(loginId, " Mixed" + loginId + "@Example.com ");
       assertThat(signup.statusCode()).isEqualTo(201);
       assertThat(signup.body()).contains("BUYER").doesNotContain("password", "email");
@@ -61,46 +62,95 @@ class AccountHttpFlowTest {
           .isEqualTo("mixed" + loginId + "@example.com");
       HttpResponse<String> loginResponse = session.login(loginId, "Pass1234!");
       assertThat(loginResponse.statusCode()).isEqualTo(200);
+      assertThat(loginResponse.body())
+          .contains("authenticated", "accessToken", "expiresIn")
+          .doesNotContain(hash);
       assertThat(loginResponse.headers().allValues("set-cookie").toString())
-          .contains("HttpOnly", "SameSite=Lax")
+          .contains("MIRINAE_REFRESH", "HttpOnly", "SameSite=Lax", "Path=/api/auth")
           .doesNotContain("Secure");
-      assertThat(session.sessionId()).isNotEmpty().isNotEqualTo(oldSession);
+      assertThat(session.accessToken()).isNotBlank();
+      assertThat(session.refreshCookie()).isNotEmpty().isNotEqualTo(oldRefresh);
       assertThat(session.get("/api/auth/me").body())
-          .contains(loginId, "BUYER")
+          .contains(loginId, "BUYER", "hasLocalPassword", "linkedProviders")
           .doesNotContain(hash);
       assertThat(session.get("/api/seller/stores/1").statusCode()).isEqualTo(403);
       assertThat(session.get("/api/seller/stores/me").statusCode()).isEqualTo(403);
-      // 로그인 전 토큰은 로그인 성공 후 폐기되어야 한다.
+      // CSRF 없이 보낸 로그아웃은 거부되고 로그인 상태가 유지된다.
       assertThat(
               session
-                  .post("/api/auth/logout", "", "application/x-www-form-urlencoded", true)
+                  .post("/api/auth/logout", "", "application/x-www-form-urlencoded", false)
                   .statusCode())
           .isEqualTo(403);
       session.refreshCsrf();
-      String loggedInCookie = session.sessionId();
-      HttpResponse<String> logout =
-          session.post("/api/auth/logout", "", "application/x-www-form-urlencoded", true);
+      String loggedInRefresh = session.refreshCookie();
+      HttpResponse<String> logout = session.logout();
       assertThat(logout.statusCode()).isEqualTo(204);
       assertThat(
               logout.headers().allValues("set-cookie").stream()
                   .flatMap(header -> java.net.HttpCookie.parse(header).stream())
                   .anyMatch(
-                      cookie -> cookie.getName().equals("JSESSIONID") && cookie.getMaxAge() == 0))
+                      cookie ->
+                          cookie.getName().equals("MIRINAE_REFRESH") && cookie.getMaxAge() == 0))
           .isTrue();
       assertThat(session.get("/api/auth/me").statusCode()).isEqualTo(401);
-      try (var oldClient = java.net.http.HttpClient.newHttpClient()) {
-        var request =
-            java.net.http.HttpRequest.newBuilder(
-                    java.net.URI.create("http://localhost:" + port + "/api/auth/me"))
-                .header("Cookie", "JSESSIONID=" + loggedInCookie)
-                .GET()
-                .build();
-        assertThat(
-                oldClient
-                    .send(request, java.net.http.HttpResponse.BodyHandlers.ofString())
-                    .statusCode())
-            .isEqualTo(401);
+      // 쿠키가 지워진 뒤 refresh는 인증을 복원하지 못한다.
+      session.refreshCsrf();
+      assertThat(session.refresh().statusCode()).isEqualTo(401);
+      assertThat(loggedInRefresh).isNotBlank();
+    }
+  }
+
+  @Test
+  void loginIdAvailabilityIsPublicAndDoesNotCache() throws Exception {
+    String loginId = uniqueId();
+    try (HttpSessionClient session = new HttpSessionClient(port)) {
+      HttpResponse<String> available =
+          session.get("/api/accounts/login-id-availability?loginId=" + loginId);
+      assertThat(available.statusCode()).isEqualTo(200);
+      assertThat(session.json(available).get("available").asBoolean()).isTrue();
+      assertThat(available.headers().allValues("Cache-Control")).containsExactly("no-store");
+
+      session.refreshCsrf();
+      assertThat(session.signup(loginId, loginId + "@example.com").statusCode()).isEqualTo(201);
+      try (HttpSessionClient anonymous = new HttpSessionClient(port)) {
+        HttpResponse<String> taken =
+            anonymous.get("/api/accounts/login-id-availability?loginId=" + loginId);
+        assertThat(taken.statusCode()).isEqualTo(200);
+        assertThat(anonymous.json(taken).get("available").asBoolean()).isFalse();
       }
+
+      List<String> invalidIds =
+          List.of("abcd", "a".repeat(21), "ABCDE", "demo_buyer", "demo-seller", "abc d");
+      for (String invalid : invalidIds) {
+        HttpResponse<String> rejected =
+            session.get(
+                "/api/accounts/login-id-availability?loginId="
+                    + java.net.URLEncoder.encode(invalid, java.nio.charset.StandardCharsets.UTF_8));
+        assertThat(rejected.statusCode()).isEqualTo(400);
+        assertThat(session.json(rejected).get("code").asString()).isEqualTo("INVALID_INPUT");
+      }
+    }
+  }
+
+  @Test
+  void publicSignupRejectsLegacyIdentifierCharacters() throws Exception {
+    try (HttpSessionClient session = new HttpSessionClient(port)) {
+      session.refreshCsrf();
+      List<String> invalidIds = List.of("demo_buyer", "demo-seller", "buyer!01");
+      for (String invalid : invalidIds) {
+        HttpResponse<String> response = session.signup(invalid, uniqueId() + "@example.com");
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(session.json(response).get("message").asString())
+            .isEqualTo("영문 소문자와 숫자만 사용하여 5~20자로 입력해 주세요.");
+      }
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM accounts WHERE login_id IN (?,?,?)",
+                  Long.class,
+                  "demo_buyer",
+                  "demo-seller",
+                  "buyer!01"))
+          .isZero();
     }
   }
 
@@ -302,6 +352,150 @@ class AccountHttpFlowTest {
                   accounts.current(loginId).id()))
           .isZero();
     }
+  }
+
+  @Test
+  void buyerCanChangeOwnDisplayNameThroughHttpAndMeReflectsIt() throws Exception {
+    String loginId = uniqueId();
+    try (HttpSessionClient session = new HttpSessionClient(port)) {
+      session.refreshCsrf();
+      assertThat(session.signup(loginId, loginId + "@example.com").statusCode()).isEqualTo(201);
+      assertThat(session.login(loginId, "Pass1234!").statusCode()).isEqualTo(200);
+      long accountId =
+          jdbc.queryForObject("SELECT id FROM accounts WHERE login_id = ?", Long.class, loginId);
+
+      // CSRF 없이는 거부되고 이름이 바뀌지 않는다.
+      HttpResponse<String> withoutCsrf =
+          session.patch("/api/buyer/profile", "{\"displayName\":\"새별명\"}", false);
+      assertThat(withoutCsrf.statusCode()).isEqualTo(403);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT display_name FROM accounts WHERE id = ?", String.class, accountId))
+          .isEqualTo("시장손님");
+
+      session.refreshCsrf();
+      HttpResponse<String> changed =
+          session.patch("/api/buyer/profile", "{\"displayName\":\"새별명\"}", true);
+      assertThat(changed.statusCode()).isEqualTo(200);
+      // 응답은 저장한 표시 이름만 돌려준다.
+      assertThat(session.json(changed).get("displayName").asString()).isEqualTo("새별명");
+      assertThat(changed.body()).doesNotContain("email", "role", "loginId");
+      assertThat(changed.headers().allValues("Cache-Control")).containsExactly("no-store");
+      assertThat(session.get("/api/auth/me").body()).contains("새별명").doesNotContain("시장손님");
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT display_name FROM accounts WHERE id = ?", String.class, accountId))
+          .isEqualTo("새별명");
+      // 이메일·역할·로그인 ID는 유지되고 인증은 계속 유효하다.
+      String storedEmail =
+          jdbc.queryForObject("SELECT email FROM accounts WHERE id=?", String.class, accountId);
+      String storedLoginId =
+          jdbc.queryForObject("SELECT login_id FROM accounts WHERE id=?", String.class, accountId);
+      String storedRole =
+          jdbc.queryForObject("SELECT role FROM accounts WHERE id=?", String.class, accountId);
+      assertThat(storedEmail).isEqualTo(loginId + "@example.com");
+      assertThat(storedLoginId).isEqualTo(loginId);
+      assertThat(storedRole).isEqualTo("BUYER");
+
+      // 경계값 2자·10자는 허용하고 1자·11자·공백·특수문자는 400 INVALID_INPUT이다.
+      assertThat(session.patch("/api/buyer/profile", "{\"displayName\":\"가나\"}", true).statusCode())
+          .isEqualTo(200);
+      String longest = "가".repeat(10);
+      assertThat(
+              session
+                  .patch("/api/buyer/profile", "{\"displayName\":\"" + longest + "\"}", true)
+                  .statusCode())
+          .isEqualTo(200);
+      for (String invalid : List.of("가", "가".repeat(11), "가 나", "별명!", " 가나 ")) {
+        HttpResponse<String> rejected =
+            session.patch("/api/buyer/profile", "{\"displayName\":\"" + invalid + "\"}", true);
+        assertThat(rejected.statusCode()).as(invalid).isEqualTo(400);
+        assertThat(session.json(rejected).get("code").asString()).isEqualTo("INVALID_INPUT");
+      }
+      HttpResponse<String> missing = session.patch("/api/buyer/profile", "{}", true);
+      assertThat(missing.statusCode()).isEqualTo(400);
+      assertThat(session.json(missing).get("code").asString()).isEqualTo("INVALID_INPUT");
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT display_name FROM accounts WHERE id = ?", String.class, accountId))
+          .isEqualTo(longest);
+    }
+  }
+
+  @Test
+  void buyerProfileSaveChangesNameAndPasswordTogetherAndExpiresBothSessions() throws Exception {
+    String loginId = uniqueId();
+    try (HttpSessionClient session = new HttpSessionClient(port);
+        HttpSessionClient otherDevice = new HttpSessionClient(port)) {
+      session.refreshCsrf();
+      assertThat(session.signup(loginId, loginId + "@example.com").statusCode()).isEqualTo(201);
+      assertThat(session.login(loginId, "Pass1234!").statusCode()).isEqualTo(200);
+      otherDevice.refreshCsrf();
+      assertThat(otherDevice.login(loginId, "Pass1234!").statusCode()).isEqualTo(200);
+      session.refreshCsrf();
+
+      String request =
+          """
+          {"displayName":"새별명","password":{"currentPassword":"%s","newPassword":"Changed123!",
+          "confirmation":"%s"}}
+          """;
+      assertThat(
+              session
+                  .patch("/api/buyer/settings", request.formatted("Wrong123!", "Changed123!"), true)
+                  .statusCode())
+          .isEqualTo(400);
+      assertThat(
+              session
+                  .patch(
+                      "/api/buyer/settings", request.formatted("Pass1234!", "Mismatch123!"), true)
+                  .statusCode())
+          .isEqualTo(400);
+      assertThat(session.get("/api/auth/me").body()).contains("시장손님");
+
+      var saved =
+          session.patch("/api/buyer/settings", request.formatted("Pass1234!", "Changed123!"), true);
+      assertThat(saved.statusCode()).isEqualTo(200);
+      assertThat(session.json(saved).get("displayName").asString()).isEqualTo("새별명");
+      assertThat(session.get("/api/auth/me").statusCode()).isEqualTo(401);
+      assertThat(otherDevice.get("/api/auth/me").statusCode()).isEqualTo(401);
+      assertThat(session.login(loginId, "Pass1234!").statusCode()).isEqualTo(401);
+      assertThat(session.login(loginId, "Changed123!").statusCode()).isEqualTo(200);
+      assertThat(session.get("/api/auth/me").body()).contains("새별명");
+    }
+  }
+
+  @Test
+  void displayNameChangeRequiresBuyerRoleAndAuthentication() throws Exception {
+    // 미인증은 401이다.
+    try (HttpSessionClient anonymous = new HttpSessionClient(port)) {
+      anonymous.refreshCsrf();
+      HttpResponse<String> unauthorized =
+          anonymous.patch("/api/buyer/profile", "{\"displayName\":\"새별명\"}", true);
+      assertThat(unauthorized.statusCode()).isEqualTo(401);
+      assertThat(anonymous.json(unauthorized).get("code").asString()).isEqualTo("UNAUTHENTICATED");
+    }
+
+    // 판매자는 403이며 판매자·다른 구매자의 이름은 바뀌지 않는다.
+    String sellerId = uniqueId();
+    String buyerId = uniqueId();
+    accounts.ensureDemoAccount(sellerId, "Pass1234!", "판매자", sellerId + "@example.com", "SELLER");
+    accounts.signup(buyerId, "Pass1234!", "구매자손", buyerId + "@example.com");
+    try (HttpSessionClient seller = new HttpSessionClient(port)) {
+      seller.refreshCsrf();
+      assertThat(seller.login(sellerId, "Pass1234!").statusCode()).isEqualTo(200);
+      HttpResponse<String> forbidden =
+          seller.patch("/api/buyer/profile", "{\"displayName\":\"새별명\"}", true);
+      assertThat(forbidden.statusCode()).isEqualTo(403);
+      assertThat(seller.json(forbidden).get("code").asString()).isEqualTo("FORBIDDEN");
+    }
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT display_name FROM accounts WHERE login_id = ?", String.class, sellerId))
+        .isEqualTo("판매자");
+    assertThat(
+            jdbc.queryForObject(
+                "SELECT display_name FROM accounts WHERE login_id = ?", String.class, buyerId))
+        .isEqualTo("구매자손");
   }
 
   @Test

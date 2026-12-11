@@ -1,3 +1,4 @@
+import { authenticatedApiHeaders } from "./authApi";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { installTestClock } from "./fixedTime";
 import { chooseBuyerMarket } from "./buyerMarket";
@@ -15,15 +16,17 @@ async function csrf(request: APIRequestContext) {
   return { [value.headerName]: value.token };
 }
 async function signApi(request: APIRequestContext, loginId: string, password: string) {
-  expect(
-    (
-      await request.post("/api/auth/login", {
-        headers: await csrf(request),
-        form: { loginId, password },
-      })
-    ).status(),
-  ).toBe(200);
-  return csrf(request);
+  const loginRes = await request.post("/api/auth/login", {
+    headers: await csrf(request),
+    form: { loginId, password },
+  });
+  expect(loginRes.status()).toBe(200);
+  const data = (await loginRes.json()) as { accessToken?: string };
+  const csrfHeaders = await csrf(request);
+  return {
+    ...csrfHeaders,
+    ...(data.accessToken ? { Authorization: `Bearer ${data.accessToken}` } : {}),
+  };
 }
 async function login(page: Page, loginId: string, password: string) {
   await page.goto("/");
@@ -31,11 +34,21 @@ async function login(page: Page, loginId: string, password: string) {
   await page.locator("#loginPassword").fill(password);
   await page.locator("#btnLoginSubmit").click();
 }
+async function logout(page: Page, selector: string) {
+  const completed = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === "/api/auth/logout",
+  );
+  await page.locator(selector).click();
+  expect((await completed).status()).toBe(204);
+  await expect(page.locator("#heading-login")).toBeVisible();
+}
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
 
-test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기 폭을 유지한다", async ({
+test("작업 화면과 폼의 폭을 유지하고 상품 수에 따라 구매자 화면이 움직이지 않는다", async ({
   page,
   browser,
 }) => {
@@ -51,7 +64,9 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
   await login(page, required("E2E_ADMIN_LOGIN_ID"), required("E2E_ADMIN_PASSWORD"));
   await expect(page.locator(".admin-workspace")).toBeVisible();
   await expect(page.locator(".admin-table-wrap tbody tr").first()).toBeVisible();
-  const initialMarkets = (await (await page.request.get("/api/admin/markets")).json()) as {
+  const initialMarkets = (await (
+    await page.request.get("/api/admin/markets", { headers: await authenticatedApiHeaders(page) })
+  ).json()) as {
     id: number;
   }[];
   await page.locator("#adminSearchQuery").fill("미리내시장");
@@ -103,7 +118,7 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
   }
   await page.setViewportSize({ width: 2560, height: 1440 });
   await page.screenshot({ path: "../output/playwright/responsive-form-qhd.png", fullPage: true });
-  await page.locator("#btnAdminLogout").click();
+  await logout(page, "#btnAdminLogout");
 
   const suffix = Date.now().toString().slice(-9);
   const sellerId = `layout_${suffix}`;
@@ -153,7 +168,9 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
         })
       ).status(),
     ).toBe(200);
-    sellerHeaders = await csrf(seller.request);
+    // 비밀번호 변경은 authVersion을 올려 기존 access/refresh를 모두 폐기한다.
+    // CSRF만 다시 받으면 이전 Bearer가 남아 이후 판매 등록이 401이 되므로 새 비밀번호로 다시 로그인한다.
+    sellerHeaders = await signApi(seller.request, sellerId, password);
     const date = required("E2E_FIXED_INSTANT").slice(0, 10);
     expect(
       (
@@ -219,7 +236,7 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
       .locator(".seller-workspace")
       .evaluate((element) => element.getBoundingClientRect().width),
   ).toBeLessThanOrEqual(1024);
-  await page.locator("#btnLogoutSeller").click();
+  await logout(page, "#btnLogoutSeller");
 
   await login(page, required("E2E_BUYER_LOGIN_ID"), required("E2E_DEMO_PASSWORD"));
 
@@ -248,14 +265,16 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
     path: "../output/playwright/responsive-products-qhd.png",
     fullPage: true,
   });
+  const workspace = page.locator(".market-workspace");
+  const workspaceWidth = await workspace.evaluate(
+    (element) => element.getBoundingClientRect().width,
+  );
   await page.locator("#productSearch").fill(`단일상품_${suffix}`);
   await page.getByRole("button", { name: "상품 검색", exact: true }).click();
   await expect(page.locator(".offer-card")).toHaveCount(1);
-  expect(
-    await page
-      .locator(".market-workspace")
-      .evaluate((element) => element.getBoundingClientRect().width),
-  ).toBeLessThanOrEqual(1152);
+  expect(await workspace.evaluate((element) => element.getBoundingClientRect().width)).toBe(
+    workspaceWidth,
+  );
   expect(
     await page.locator(".offer-card").evaluate((element) => element.getBoundingClientRect().width),
   ).toBeLessThan(420);
@@ -266,6 +285,9 @@ test("큰 작업 화면은 확장하고 적은 상품·폼·빈 결과는 읽기
   await page.locator("#productSearch").fill(`빈결과_${suffix}`);
   await page.getByRole("button", { name: "상품 검색", exact: true }).click();
   await expect(page.locator("#buyerOfferEmpty")).toBeVisible();
+  expect(await workspace.evaluate((element) => element.getBoundingClientRect().width)).toBe(
+    workspaceWidth,
+  );
   expect(
     await page
       .locator(".market-empty")

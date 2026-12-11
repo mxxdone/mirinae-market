@@ -39,7 +39,19 @@ class CheckoutCodeCapacityTest {
     var end = LocalTime.of(18, 0);
     var deadline = LocalTime.of(13, 0);
     var pending =
-        new CheckoutRow(7, 9, "capacity", 0, "SUCCESS", "PENDING", null, null, 0, clock.instant());
+        new CheckoutRow(
+            7,
+            9,
+            "capacity",
+            0,
+            "SUCCESS",
+            "PENDING",
+            null,
+            null,
+            0,
+            clock.instant(),
+            "CART",
+            "ALL");
     var failed =
         new CheckoutRow(
             7,
@@ -51,7 +63,9 @@ class CheckoutCodeCapacityTest {
             "PICKUP_CODE_EXHAUSTED",
             "코드 공간 소진",
             0,
-            clock.instant());
+            clock.instant(),
+            "CART",
+            "ALL");
     when(data.find(9, "capacity")).thenReturn(Optional.of(pending)).thenReturn(Optional.of(failed));
     when(data.items(7))
         .thenReturn(
@@ -81,7 +95,7 @@ class CheckoutCodeCapacityTest {
               BigDecimal.valueOf(1000));
       when(inventory.describe(id)).thenReturn(new InventoryOffer(offer, true));
     }
-    when(data.freePickupCode(1, date)).thenReturn(Optional.of("123456"));
+    when(data.freePickupCode(1, date)).thenReturn(Optional.of("1234"));
     when(data.freePickupCode(2, date)).thenReturn(Optional.empty());
     var service =
         new CheckoutTransactions(

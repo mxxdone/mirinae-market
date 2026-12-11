@@ -64,6 +64,15 @@ class PickupCodeMigrationIntegrationTest {
           .migrate();
       assertThat(
               jdbc.queryForObject(
+                  "SELECT count(*) FROM checkouts WHERE source='CART' AND request_fingerprint='ALL'",
+                  Long.class))
+          .isEqualTo(3);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM store_orders WHERE market_name='마이그레이션시장'", Long.class))
+          .isEqualTo(3);
+      assertThat(
+              jdbc.queryForObject(
                   "SELECT pickup_code FROM store_orders WHERE id=?", String.class, orders[0]))
           .isEqualTo("111111");
       assertThat(
@@ -79,6 +88,19 @@ class PickupCodeMigrationIntegrationTest {
       assertThatThrownBy(
               () ->
                   jdbc.update("UPDATE store_orders SET pickup_code='111111' WHERE id=?", orders[1]))
+          .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM accounts WHERE withdrawn_at IS NULL", Long.class))
+          .isEqualTo(2);
+      jdbc.update("UPDATE store_orders SET pickup_code='0042' WHERE id=?", orders[1]);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT pickup_code FROM store_orders WHERE id=?", String.class, orders[1]))
+          .isEqualTo("0042");
+      assertThatThrownBy(
+              () ->
+                  jdbc.update("UPDATE store_orders SET pickup_code='00042' WHERE id=?", orders[1]))
           .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
     }
   }

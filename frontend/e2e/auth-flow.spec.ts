@@ -1,8 +1,33 @@
+import { buyerHeaderAction } from "./buyerHeader";
 import { expect, test } from "@playwright/test";
 import { installTestClock } from "./fixedTime";
 
 test.beforeEach(async ({ page }) => {
   await installTestClock(page);
+});
+
+test("로그인 제목의 자동 포커스는 테두리 없이 유지하고 입력란은 키보드 포커스를 표시한다", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname.startsWith("/api/"),
+    (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/auth/csrf") {
+        return route.fulfill({ json: { token: "mock-csrf", headerName: "X-CSRF-TOKEN" } });
+      }
+      return route.fulfill({ status: 401, json: { code: "UNAUTHENTICATED" } });
+    },
+  );
+  await page.goto("/");
+  const heading = page.locator("#heading-login");
+  await expect(heading).toBeFocused();
+  await expect(heading).toHaveCSS("outline-style", "none");
+
+  await page.keyboard.press("Tab");
+  const loginId = page.locator("#loginUserId");
+  await expect(loginId).toBeFocused();
+  await expect(loginId).toHaveCSS("outline-style", "solid");
 });
 
 /**
@@ -24,7 +49,7 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
   }) => {
     // 매 실행 고유한 ID 및 이메일 생성
     const uniqueSuffix = Date.now().toString().slice(-6);
-    const testLoginId = `buyer_${uniqueSuffix}`;
+    const testLoginId = `buyer${uniqueSuffix}`;
     const testEmail = `buyer_${uniqueSuffix}@market.local`;
     const testName = `구매자${uniqueSuffix.slice(-3)}`;
     const testPassword = "Password1234!";
@@ -40,25 +65,50 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     // 로그인 화면에서 회원가입으로 이동
     const toSignupBtn = page.locator('button:has-text("구매자 회원가입하기")');
     await toSignupBtn.click();
-    await expect(page.locator("#heading-signup")).toBeVisible();
+    await expect(page.locator("#heading-signup")).toBeFocused();
+    await expect(page).toHaveTitle(/회원가입 · 미리내 마켓$/);
 
     // 4필드 입력 (임의 trim 없음)
+    let availabilityRequests = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/accounts/login-id-availability")
+        availabilityRequests += 1;
+    });
     await page.locator("#signupUserId").fill(testLoginId);
+    expect(availabilityRequests).toBe(0);
+    await page.getByRole("button", { name: "중복 확인", exact: true }).click();
+    await expect(page.locator("#signupUserIdHelp")).toHaveText("사용 가능한 아이디입니다.");
+    await expect(page.getByRole("button", { name: "중복 확인", exact: true })).toBeDisabled();
+    await page.locator("#signupUserId").fill(`${testLoginId}a`);
+    await expect(page.getByRole("button", { name: "중복 확인", exact: true })).toBeEnabled();
+    await expect(page.getByText("사용 가능한 아이디입니다.", { exact: true })).toHaveCount(0);
+    expect(availabilityRequests).toBe(1);
+    await page.locator("#signupUserId").fill(testLoginId);
+    await page.getByRole("button", { name: "중복 확인", exact: true }).click();
+    await expect(page.getByRole("button", { name: "중복 확인", exact: true })).toBeDisabled();
     await page.locator("#signupEmail").fill(testEmail);
     await page.locator("#signupName").fill(testName);
     await page.locator("#signupPassword").fill(testPassword);
+    await page.locator("#signupPasswordConfirmation").fill("Different1234!");
+    await expect(page.locator("#signupPasswordConfirmationError")).toHaveCount(0);
+    await page.locator("#btnSignupSubmit").click();
+    await expect(page.locator("#signupPasswordConfirmationError")).toBeVisible();
+    await expect(page.locator("#signupPasswordConfirmation")).toBeFocused();
+    await page.locator("#signupPasswordConfirmation").fill(testPassword);
     expect(svgErrors).toEqual([]);
 
     // 가입 제출
     await page.locator("#btnSignupSubmit").click();
 
-    // 가입 완료 화면 확인 (자동 로그인 없음 명시)
-    await expect(page.locator("#heading-complete")).toBeVisible();
-    await expect(page.locator("text=자동 로그인은 지원하지 않습니다")).toBeVisible();
+    // 간소화된 완료 화면과 자동 로그인 없는 실제 세션 상태를 확인한다.
+    await expect(page.locator("#heading-complete")).toHaveText("회원가입이 완료되었습니다.");
+    await expect(page.locator("#heading-complete")).toBeFocused();
+    expect((await page.request.get("/api/auth/me")).status()).toBe(401);
 
     // 가입 완료 화면에서 로그인 화면으로 이동
     await page.locator("#btnGoToLogin").click();
-    await expect(page.locator("#heading-login")).toBeVisible();
+    await expect(page.locator("#heading-login")).toBeFocused();
+    await expect(page).toHaveTitle("로그인 · 미리내 마켓");
 
     // 인계된 아이디 확인 및 비밀번호 입력
     await expect(page.locator("#loginUserId")).toHaveValue(testLoginId);
@@ -72,52 +122,138 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await expect(page.locator("#heading-market")).toBeVisible();
     await expect(page.locator("#heading-buyer-summary")).toHaveCount(0);
     await expect(page.locator("#buyerSelectProvince")).toBeVisible();
+    const header = page.locator(".app-header");
+    await expect(header.getByRole("button", { name: "미리내마켓 홈" })).toBeVisible();
+    await expect(header.getByRole("navigation", { name: "구매자 메뉴" })).toBeVisible();
+    await expect(header.getByRole("button", { name: "장바구니", exact: true })).toHaveCount(1);
+    await expect(page.locator(".main-viewport .buyer-utility-nav")).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(header.getByRole("button", { name: "계정 메뉴", exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+    await page.setViewportSize({ width: 1920, height: 1080 });
     await page.reload();
     await expect(page.locator("#buyerSelectProvince")).toBeVisible();
-    await page.getByRole("button", { name: "내 계정", exact: true }).click();
+    await buyerHeaderAction(page, "내 계정");
     await expect(page).toHaveURL(/#account$/);
     await expect(page.locator("#heading-buyer-summary")).toBeVisible();
     await expect(page.locator("#userSummaryDisplayName")).toHaveText(testName);
     await expect(page.locator("#userSummaryLoginId")).toHaveText(testLoginId);
     await expect(page.locator("#userSummaryRole")).toHaveText("구매자");
+    await expect(page.locator("#userSummaryEmail")).toHaveText(testEmail);
 
-    // 페이지 새로고침 시에도 세션 유지 확인
+    // 잘못된 표시 이름 입력 차단 (클라이언트 유효성 검증: 1자 또는 특수문자)
+    await page.locator("#btnEditBuyerDisplayName").click();
+    await page.locator("#inputChangeDisplayName").fill("김");
+    await page.locator("#btnSaveBuyerSettings").click();
+    await expect(page.locator("#changeDisplayNameError")).toHaveText(
+      "한글·영문·숫자를 사용하여 2~10자로 입력해 주세요.",
+    );
+    await expect(page.locator("#inputChangeDisplayName")).toBeFocused();
+
+    // 정상적인 새 표시 이름 저장
+    const updatedName = `새이름${uniqueSuffix.slice(-3)}`;
+    await page.locator("#inputChangeDisplayName").fill(updatedName);
+    await page.locator("#btnSaveBuyerSettings").click();
+    await expect(page.locator("#changeDisplayNameStatus")).toHaveText(
+      "표시 이름이 변경되었습니다.",
+    );
+    await expect(page.locator("#userSummaryDisplayName")).toHaveText(updatedName);
+
+    // 페이지 새로고침 시에도 변경된 표시 이름 및 세션 유지 확인
     await page.reload();
     await expect(page.locator("#heading-buyer-summary")).toBeVisible();
     await expect(page.locator("#userSummaryLoginId")).toHaveText(testLoginId);
+    await expect(page.locator("#userSummaryDisplayName")).toHaveText(updatedName);
+
+    await expect(page.locator("#userSummaryEmail")).toHaveText(testEmail);
+
+    // 이름과 비밀번호를 함께 저장하면 새 비밀번호로 다시 로그인해야 한다.
+    const nextName = `변경이름${uniqueSuffix.slice(-3)}`;
+    const nextPassword = "NextPassword123!";
+    await page.locator("#btnEditBuyerDisplayName").click();
+    await page.locator("#inputChangeDisplayName").fill(nextName);
+    await page.locator("#buyer-currentPassword").fill(testPassword);
+    await page.locator("#buyer-newPassword").fill(nextPassword);
+    await page.locator("#buyer-confirmation").fill(nextPassword);
+    await page.locator("#btnSaveBuyerSettings").click();
+    await expect(page.locator("#heading-login")).toBeVisible();
+    await expect(page.locator("#loginAlertBox")).toContainText("새 비밀번호로 로그인해 주세요.");
+    await page.locator("#loginUserId").fill(testLoginId);
+    await page.locator("#loginPassword").fill(nextPassword);
+    await page.locator("#btnLoginSubmit").click();
+    await expect(page.locator("#heading-market")).toBeVisible();
+    await buyerHeaderAction(page, "내 계정");
+    await expect(page.locator("#userSummaryDisplayName")).toHaveText(nextName);
 
     // 로그아웃 수행
-    await page.locator("#btnLogout").click();
+    await buyerHeaderAction(page, "로그아웃");
     await expect(page.locator("#heading-login")).toBeVisible();
   });
 
-  test("2. 중복 아이디 또는 이메일 가입 실패 (409 DUPLICATE_ACCOUNT)", async ({ page }) => {
-    const existingBuyerId = requireEnv("E2E_BUYER_LOGIN_ID");
+  test("2. 아이디 사전 중복 안내와 최종 가입의 중복 거절을 유지한다", async ({ page }) => {
+    const existingBuyerId = `taken${Date.now().toString().slice(-10)}`;
     const demoPassword = requireEnv("E2E_DEMO_PASSWORD");
 
     await page.goto("/");
+    // 초기 세션 확인이 발급하는 CSRF 쿠키와 테스트 준비 요청이 겹치지 않게 한다.
+    await expect(page.locator("#heading-login")).toBeVisible();
+    const csrf = (await (await page.request.get("/api/auth/csrf")).json()) as {
+      headerName: string;
+      token: string;
+    };
+    const account = {
+      loginId: existingBuyerId,
+      password: demoPassword,
+      displayName: "중복테스트",
+      email: `${existingBuyerId}@market.local`,
+    };
+    const created = await page.request.post("/api/accounts", {
+      headers: { [csrf.headerName]: csrf.token },
+      data: account,
+    });
+    expect(created.status()).toBe(201);
     await page.locator('button:has-text("구매자 회원가입하기")').click();
     await expect(page.locator("#heading-signup")).toBeVisible();
 
     // 이미 존재하는 계정 아이디로 가입 시도
     await page.locator("#signupUserId").fill(existingBuyerId);
+    await page.getByRole("button", { name: "중복 확인", exact: true }).click();
     await page.locator("#signupEmail").fill(`new_${Date.now()}@market.local`);
     await page.locator("#signupName").fill("중복테스트");
     await page.locator("#signupPassword").fill(demoPassword);
+    await page.locator("#signupPasswordConfirmation").fill(demoPassword);
 
-    const duplicateResponse = page.waitForResponse(
-      (response) =>
-        response.url().endsWith("/api/accounts") && response.request().method() === "POST",
+    await expect(page.locator("#signupUserIdError")).toHaveText(
+      "이미 사용 중인 아이디입니다. 다른 아이디를 입력해 주세요.",
     );
+    let signupRequests = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/accounts")
+        signupRequests += 1;
+    });
     await page.locator("#btnSignupSubmit").click();
-    const response = await duplicateResponse;
+    expect(signupRequests).toBe(0);
+    await expect(page.locator("#signupUserId")).toBeFocused();
+
+    // 새 아이디로 사전 확인을 통과해도 기존 이메일로 가입하면 복구 안내를 표시한다.
+    await page.locator("#signupUserId").fill(`new${Date.now()}`);
+    await page.getByRole("button", { name: "중복 확인", exact: true }).click();
+    await expect(page.locator("#signupUserIdHelp")).toHaveText("사용 가능한 아이디입니다.");
+    await page.locator("#signupEmail").fill(account.email);
+    await page.locator("#btnSignupSubmit").click();
+    await expect(page.locator("#signupAlertBox")).toContainText(
+      "다른 아이디나 이메일로 다시 시도해 주세요. 이미 가입했다면 로그인해 주세요.",
+    );
+
+    // 사전 조회를 건너뛰어도 최종 서버 가입은 중복을 거절한다.
+    const response = await page.request.post("/api/accounts", {
+      headers: { [csrf.headerName]: csrf.token },
+      data: { ...account, email: `other_${Date.now()}@market.local` },
+    });
     expect(response.status()).toBe(409);
     expect(await response.json()).toMatchObject({ code: "DUPLICATE_ACCOUNT" });
-
-    // 실제 서버 계약과 중복 오류 배너를 함께 확인합니다.
-    const alertBox = page.locator("#signupAlertBox");
-    await expect(alertBox).toBeVisible();
-    await expect(alertBox).toContainText("이미 사용 중인 ID 또는 이메일입니다.");
   });
 
   test("3. 잘못된 인증 자격증명으로 로그인 실패 (401 INVALID_CREDENTIALS)", async ({ page }) => {
@@ -145,22 +281,37 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await page.goto("/");
     await page.locator("#loginUserId").fill(buyerId);
     await page.locator("#loginPassword").fill(demoPassword);
+    const loginResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/auth/login") &&
+        response.request().method() === "POST" &&
+        response.status() === 200,
+    );
     await page.locator("#btnLoginSubmit").click();
+    const loginResponse = await loginResponsePromise;
+    const loginData = (await loginResponse.json()) as { accessToken?: string };
+    const authHeaders: Record<string, string> = loginData.accessToken
+      ? { Authorization: `Bearer ${loginData.accessToken}` }
+      : {};
 
     await expect(page.locator("#heading-market")).toBeVisible();
 
     // 구매자 UI는 매장 진입을 제공하지 않으며, 같은 브라우저 세션의 직접 요청도 거부됩니다.
-    const response = await context.request.get(`/api/seller/stores/${storeAId}`);
+    const response = await context.request.get(`/api/seller/stores/${storeAId}`, {
+      headers: authHeaders,
+    });
     expect(response.status()).toBe(403);
     expect(await response.json()).toMatchObject({ code: "FORBIDDEN" });
-    const currentStore = await context.request.get("/api/seller/stores/me");
+    const currentStore = await context.request.get("/api/seller/stores/me", {
+      headers: authHeaders,
+    });
     expect(currentStore.status()).toBe(403);
     await expect(page.locator("#heading-market")).toBeVisible();
     await expect(page.locator("#storeInfoId")).not.toBeVisible();
 
-    await page.getByRole("button", { name: "내 계정", exact: true }).click();
+    await buyerHeaderAction(page, "내 계정");
     // 로그아웃
-    await page.locator("#btnLogout").click();
+    await buyerHeaderAction(page, "로그아웃");
     await expect(page.locator("#heading-login")).toBeVisible();
   });
 
@@ -191,10 +342,23 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
       await expect(page.locator("#storeIdInput")).toHaveCount(0);
       await expect(page.locator("#btnQueryStore")).toHaveCount(0);
 
+      const refreshResponsePromise = page.waitForResponse(
+        (response) =>
+          response.url().includes("/api/auth/refresh") &&
+          response.request().method() === "POST" &&
+          response.status() === 200,
+      );
       await page.reload();
+      const refreshResponse = await refreshResponsePromise;
+      const refreshData = (await refreshResponse.json()) as { accessToken?: string };
+      const authHeaders: Record<string, string> = refreshData.accessToken
+        ? { Authorization: `Bearer ${refreshData.accessToken}` }
+        : {};
       await expect(page.locator("#storeInfoId")).toHaveText(ownStoreId);
 
-      const response = await context.request.get(`/api/seller/stores/${foreignStoreId}`);
+      const response = await context.request.get(`/api/seller/stores/${foreignStoreId}`, {
+        headers: authHeaders,
+      });
       expect(response.status()).toBe(403);
       expect(await response.json()).toMatchObject({ code: "FORBIDDEN" });
       await expect(page.locator("#storeInfoId")).toHaveText(ownStoreId);
@@ -214,7 +378,18 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await page.goto("/");
     await page.locator("#loginUserId").fill(sellerAId);
     await page.locator("#loginPassword").fill(demoPassword);
+    const loginResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/auth/login") &&
+        response.request().method() === "POST" &&
+        response.status() === 200,
+    );
     await page.locator("#btnLoginSubmit").click();
+    const loginResponse = await loginResponsePromise;
+    const loginData = (await loginResponse.json()) as { accessToken?: string };
+    const authHeaders: Record<string, string> = loginData.accessToken
+      ? { Authorization: `Bearer ${loginData.accessToken}` }
+      : {};
 
     await expect(page.locator("#heading-seller-store")).toBeVisible();
     await expect(page.locator("#storeInfoId")).toHaveCount(0);
@@ -232,7 +407,7 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     const csrfResponse = await context.request.get("/api/auth/csrf");
     const csrf = (await csrfResponse.json()) as { headerName: string; token: string };
     const logoutResponse = await context.request.post("/api/auth/logout", {
-      headers: { [csrf.headerName]: csrf.token },
+      headers: { [csrf.headerName]: csrf.token, ...authHeaders },
     });
     expect(logoutResponse.status()).toBe(204);
 
@@ -290,7 +465,7 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await page.locator("#btnLoginSubmit").click();
 
     await expect(page.locator("#heading-market")).toBeVisible();
-    await page.getByRole("button", { name: "내 계정", exact: true }).click();
+    await buyerHeaderAction(page, "내 계정");
     // 직접 연 내 계정에서 오프라인 로그아웃 확인
     await expect(page.locator("#heading-buyer-summary")).toBeVisible();
     await expect(page.locator("#userSummaryLoginId")).toHaveText(buyerId);
@@ -299,7 +474,7 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await context.setOffline(true);
 
     // 2) 로그아웃 클릭
-    await page.locator("#btnLogout").click();
+    await buyerHeaderAction(page, "로그아웃");
 
     // 3) 통신 실패 시 개인정보(표시이름, 아이디, 역할)가 화면에 그대로 유지되어야 함
     await expect(page.locator("#heading-buyer-summary")).toBeVisible();
@@ -314,10 +489,61 @@ test.describe("미리내 마켓 Phase 2 실제 인증 및 인가 흐름", () => 
     await context.setOffline(false);
 
     // 6) 로그아웃 재시도
-    await page.locator("#btnLogout").click();
+    await buyerHeaderAction(page, "로그아웃");
 
     // 7) 정상 로그아웃되어 로그인 화면으로 전환 및 개인정보 폐기 확인
     await expect(page.locator("#heading-login")).toBeVisible();
     await expect(page.locator("#userSummaryLoginId")).not.toBeVisible();
   });
+});
+
+test("구매자 탈퇴는 취소 시 보존하고 비밀번호 실패 후 재시도하며 완료 시 개인 상태를 폐기한다", async ({
+  page,
+}) => {
+  const loginId = `retire${Date.now().toString().slice(-10)}`;
+  const password = requireEnv("E2E_DEMO_PASSWORD");
+  await page.goto("/");
+  const csrf = (await (await page.request.get("/api/auth/csrf")).json()) as {
+    headerName: string;
+    token: string;
+  };
+  const created = await page.request.post("/api/accounts", {
+    headers: { [csrf.headerName]: csrf.token },
+    data: { loginId, password, displayName: "탈퇴검증", email: `${loginId}@market.local` },
+  });
+  expect(created.status()).toBe(201);
+  await page.locator("#loginUserId").fill(loginId);
+  await page.locator("#loginPassword").fill(password);
+  await page.locator("#btnLoginSubmit").click();
+  await expect(page.locator("#heading-market")).toBeVisible();
+  await buyerHeaderAction(page, "내 계정");
+  let requests = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === "/api/buyer/withdrawal")
+      requests += 1;
+  });
+  await page.getByRole("button", { name: "회원 탈퇴", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "회원 탈퇴하시겠어요?" });
+  await dialog.getByRole("button", { name: "취소", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  expect(requests).toBe(0);
+  await page.getByRole("button", { name: "회원 탈퇴", exact: true }).click();
+  await page.locator("#withdrawal-password").fill("WrongPassword1234!");
+  await dialog.getByRole("button", { name: "탈퇴하기", exact: true }).click();
+  await expect(page.locator("#withdrawal-error")).toBeVisible();
+  await expect(dialog).toBeVisible();
+  await page.locator("#withdrawal-password").fill(password);
+  await dialog.getByRole("button", { name: "탈퇴하기", exact: true }).click();
+  await expect(page.locator("#heading-login")).toBeVisible();
+  await expect(page.locator("#userSummaryLoginId")).toHaveCount(0);
+  expect((await page.request.get("/api/auth/me")).status()).toBe(401);
+  const available = await page.request.get(
+    `/api/accounts/login-id-availability?loginId=${loginId}`,
+  );
+  expect(await available.json()).toEqual({ available: false });
+  await page.locator("#loginUserId").fill(loginId);
+  await page.locator("#loginPassword").fill(password);
+  await page.locator("#btnLoginSubmit").click();
+  await expect(page.locator("#loginAlertBox")).toBeVisible();
+  await expect(page.locator("#heading-login")).toBeVisible();
 });

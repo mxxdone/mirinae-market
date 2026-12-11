@@ -1,3 +1,5 @@
+import { authenticatedApiHeaders } from "./authApi";
+import { buyerHeaderAction } from "./buyerHeader";
 import { expect, test, type Page } from "@playwright/test";
 import type { Checkout } from "../src/api/checkout";
 import type { StoreOrderView } from "../src/api/operations";
@@ -32,16 +34,14 @@ async function login(page: Page, id: string, role: "buyer" | "seller" | "admin")
   ).toBeVisible();
 }
 async function logout(page: Page, role: "buyer" | "seller" | "admin") {
-  if (role === "buyer") await page.goto("/#account");
-  await page
-    .locator(
-      role === "buyer" ? "#btnLogout" : role === "seller" ? "#btnLogoutSeller" : "#btnAdminLogout",
-    )
-    .click();
+  if (role === "buyer") await buyerHeaderAction(page, "로그아웃");
+  else await page.locator(role === "seller" ? "#btnLogoutSeller" : "#btnAdminLogout").click();
   await expect(page.locator("#heading-login")).toBeVisible();
 }
 async function orders(page: Page): Promise<Checkout[]> {
-  const response = await page.request.get("/api/buyer/orders");
+  const response = await page.request.get("/api/buyer/orders", {
+    headers: await authenticatedApiHeaders(page),
+  });
   expect(response.status()).toBe(200);
   return (await response.json()) as Checkout[];
 }
@@ -51,14 +51,16 @@ async function fixture(page: Page, key: string): Promise<Checkout> {
   return result;
 }
 async function buyerOrders(page: Page) {
-  await page.getByRole("button", { name: "주문 내역", exact: true }).click();
+  await buyerHeaderAction(page, "주문 내역");
   await expect(page.locator("#orders-heading")).toBeVisible();
 }
 async function refundCompleted(page: Page, order: StoreOrderView, amount: string) {
   await expect
     .poll(
       async () => {
-        const response = await page.request.get(`/api/buyer/store-orders/${order.id}`);
+        const response = await page.request.get(`/api/buyer/store-orders/${order.id}`, {
+          headers: await authenticatedApiHeaders(page),
+        });
         expect(response.status()).toBe(200);
         return ((await response.json()) as StoreOrderView).refundedWon;
       },
@@ -142,22 +144,30 @@ test.describe.serial("Phase 5 실제 주문 운영", () => {
     await expect(card.locator(".pickup-code-box")).toContainText(
       order.pickupCode ?? "missing-code",
     );
-    const stale = await holdFirstResponse(page, "**/api/buyer/orders");
+    const cancel = page.locator(`#btnCancelOrder-${order.id}`);
+    const refresh = await holdFirstResponse(page, "**/api/buyer/orders");
     await page.locator("#btnRefreshOrders").click();
-    await stale.arrived;
+    await refresh.arrived;
+    try {
+      await expect(cancel).toBeDisabled();
+    } finally {
+      await refresh.release();
+    }
+    await expect(cancel).toBeEnabled();
     const keys = await loseFirstMutationResponse(
       page,
       `**/api/buyer/store-orders/${order.id}/cancellations`,
     );
-    await page.locator(`#btnCancelOrder-${order.id}`).click();
-    await page.locator("#btnConfirmCancellation").click();
-    await expect(page.locator("#btnRetryCancellation")).toBeVisible();
-    await expect(page.locator("#btnConfirmCancellation")).toBeEnabled();
-    await page.locator("#btnConfirmCancellation").click();
+    await cancel.click();
+    const dialog = page.getByRole("dialog");
+    const confirm = dialog.locator("#btnConfirmCancellation");
+    await confirm.click();
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(confirm).toBeEnabled();
+    await confirm.click();
+    await expect(page.locator(`#storeOrderStatus-${order.id}`)).toHaveText("취소 완료");
     expect(keys).toHaveLength(2);
     expect(keys[1]).toBe(keys[0]);
-    await stale.release();
-    await expect(page.locator(`#storeOrderStatus-${order.id}`)).toHaveText("취소 완료");
     await refundCompleted(page, order, "2000");
     await card.screenshot({ path: "../.local/verification/phase5-general-cancelled.png" });
   });
@@ -258,7 +268,33 @@ test.describe.serial("Phase 5 실제 주문 운영", () => {
     await expect(page.locator("#reportNoticeBox")).toContainText("접수");
     await oldReports.release();
     await expect(page.getByRole("dialog").getByRole("alert")).toHaveCount(0);
-    const response = await page.request.get(`/api/buyer/stores/${order.storeId}/reports`);
+    const ownReport = page.locator(".own-report-item");
+    await ownReport.getByRole("button", { name: /제보 수정$/ }).click();
+    await page.locator("#reportDescriptionInput").fill("매장 입구 위치를 다시 확인해 주세요.");
+    await page.getByRole("button", { name: "수정 저장", exact: true }).click();
+    await expect(ownReport).toContainText("매장 입구 위치를 다시 확인해 주세요.");
+    let deletionRequests = 0;
+    page.on("request", (request) => {
+      if (request.method() === "DELETE" && new URL(request.url()).pathname.includes("/reports/"))
+        deletionRequests += 1;
+    });
+    await ownReport.getByRole("button", { name: /제보 삭제$/ }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "제보를 삭제할까요?" });
+    await deleteDialog.getByRole("button", { name: "취소", exact: true }).click();
+    await expect(deleteDialog).not.toBeVisible();
+    expect(deletionRequests).toBe(0);
+    await expect(ownReport).toHaveCount(1);
+    await ownReport.getByRole("button", { name: /제보 삭제$/ }).click();
+    await deleteDialog.getByRole("button", { name: "삭제", exact: true }).click();
+    await expect(ownReport).toHaveCount(0);
+    expect(deletionRequests).toBe(1);
+    await page.locator("#reportTypeSelect").selectOption("LOCATION_ERROR");
+    await page.locator("#reportDescriptionInput").fill("표시된 위치가 실제 매장 위치와 다릅니다.");
+    await page.locator("#btnSubmitStoreReport").click();
+    await expect(ownReport).toHaveCount(1);
+    const response = await page.request.get(`/api/buyer/stores/${order.storeId}/reports`, {
+      headers: await authenticatedApiHeaders(page),
+    });
     const reports = (await response.json()) as { id: number; status: string }[];
     expect(reports).toHaveLength(1);
     expect(first(reports).status).toBe("OPEN");
@@ -284,7 +320,9 @@ test.describe.serial("Phase 5 실제 주문 운영", () => {
     );
     await page.locator("#btnAdminToggleOperation").click();
     await lateOperation.arrived;
-    const storeList = await page.request.get("/api/admin/stores?query=미수령%20검증매장");
+    const storeList = await page.request.get("/api/admin/stores?query=미수령%20검증매장", {
+      headers: await authenticatedApiHeaders(page),
+    });
     const other = first((await storeList.json()) as { id: number }[]);
     await adminRow(page, other.id).getByRole("button", { name: /상세/ }).click();
     await page.locator("#adminOperationReasonInput").fill("새 상세에서 작성 중인 사유");
@@ -294,14 +332,18 @@ test.describe.serial("Phase 5 실제 주문 운영", () => {
     );
     await page.locator("#btnAdminRefresh").click();
     await expect(adminRow(page, order.storeId)).toContainText("일반취소 검증매장");
-    const stopped = await page.request.get("/api/admin/stores?query=일반취소%20검증매장");
+    const stopped = await page.request.get("/api/admin/stores?query=일반취소%20검증매장", {
+      headers: await authenticatedApiHeaders(page),
+    });
     expect(first((await stopped.json()) as { suspended: boolean }[]).suspended).toBe(true);
     await adminRow(page, order.storeId).getByRole("button", { name: /상세/ }).click();
     await page.locator("#adminOperationReasonInput").fill("정상 영업 재개 확인");
     await page.locator("#btnAdminToggleOperation").click();
     await expect
       .poll(async () => {
-        const result = await page.request.get("/api/admin/stores?query=일반취소%20검증매장");
+        const result = await page.request.get("/api/admin/stores?query=일반취소%20검증매장", {
+          headers: await authenticatedApiHeaders(page),
+        });
         return first((await result.json()) as { suspended: boolean }[]).suspended;
       })
       .toBe(false);
@@ -413,7 +455,9 @@ test.describe.serial("Phase 5 실제 주문 운영", () => {
     await expect
       .poll(
         async () => {
-          const response = await page.request.get("/api/admin/refunds");
+          const response = await page.request.get("/api/admin/refunds", {
+            headers: await authenticatedApiHeaders(page),
+          });
           expect(response.status()).toBe(200);
           return ((await response.json()) as { id: number; status: string }[]).find(
             (value) => value.id === refund.id,

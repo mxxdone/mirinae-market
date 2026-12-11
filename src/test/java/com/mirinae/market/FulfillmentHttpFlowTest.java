@@ -4,22 +4,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mirinae.market.modules.account.business.AccountService;
 import com.mirinae.market.modules.checkout.business.CheckoutService;
+import com.mirinae.market.modules.checkout.business.FulfillmentService;
 import com.mirinae.market.modules.checkout.business.RefundService;
 import com.mirinae.market.modules.checkout.business.StoreOrderView;
 import com.mirinae.market.modules.store.business.StoreService;
 import com.mirinae.market.support.HttpSessionClient;
 import com.mirinae.market.support.PostgresTestConfig;
+import com.mirinae.market.support.RedisTestConfig;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementSetter;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import tools.jackson.databind.json.JsonMapper;
 
 @SpringBootTest(
@@ -29,18 +40,24 @@ import tools.jackson.databind.json.JsonMapper;
       "admin.bootstrap.login-id=fulfillment_admin", "admin.bootstrap.password=Admin1234!",
       "admin.bootstrap.email=fulfillment-admin@example.com"
     })
-@Import({PostgresTestConfig.class, ProductHttpFlowTest.TimeConfig.class})
+@Import({
+  PostgresTestConfig.class,
+  RedisTestConfig.class,
+  ProductHttpFlowTest.TimeConfig.class,
+  FulfillmentHttpFlowTest.OrderQueryCountConfig.class
+})
 class FulfillmentHttpFlowTest {
   @Autowired private AccountService accounts;
   @Autowired private StoreService stores;
   @Autowired private CheckoutService checkout;
+  @Autowired private FulfillmentService fulfillment;
   @Autowired private RefundService refunds;
 
   @Autowired
   private com.mirinae.market.modules.checkout.business.RefundTransactions refundTransactions;
 
   @Autowired private com.mirinae.market.modules.checkout.business.MockRefundService mockRefunds;
-  @Autowired private JdbcTemplate jdbc;
+  @Autowired private OrderQueryJdbcTemplate jdbc;
   @Autowired private ProductHttpFlowTest.TestClock clock;
 
   @Value("${local.server.port}")
@@ -84,6 +101,78 @@ class FulfillmentHttpFlowTest {
         store,
         product);
   }
+
+  @Test
+  void orderListQueryCountsStayConstantAsResultsGrow() {
+    var first = order();
+    var date = LocalDate.parse("2026-10-13");
+    var initialSeller =
+        jdbc.measure(() -> fulfillment.sellerOrders(seller, store, date, 0).items());
+    var initialBuyer = jdbc.measure(() -> checkout.history(buyer));
+    assertThat(initialSeller.result()).hasSize(1);
+    assertThat(initialBuyer.result()).hasSize(1);
+
+    var second = order();
+    var third = order();
+    var sellerOrders = jdbc.measure(() -> fulfillment.sellerOrders(seller, store, date, 0).items());
+    assertThat(sellerOrders.result())
+        .extracting(StoreOrderView::id)
+        .containsExactly(third.id(), second.id(), first.id());
+    assertThat(sellerOrders.result()).allMatch(order -> order.pickupCode() == null);
+    assertThat(sellerOrders.count()).isEqualTo(initialSeller.count()).isEqualTo(3);
+
+    var buyerOrders = jdbc.measure(() -> checkout.history(buyer));
+    assertThat(buyerOrders.result())
+        .flatExtracting(view -> view.storeOrders())
+        .containsExactly(third, second, first);
+    assertThat(buyerOrders.count()).isEqualTo(initialBuyer.count()).isEqualTo(4);
+  }
+
+  @TestConfiguration(proxyBeanMethods = false)
+  static class OrderQueryCountConfig {
+    @Bean
+    OrderQueryJdbcTemplate jdbcTemplate(DataSource dataSource) {
+      return new OrderQueryJdbcTemplate(dataSource);
+    }
+  }
+
+  private static final class OrderQueryJdbcTemplate extends JdbcTemplate {
+    private final ThreadLocal<List<String>> queriesByCaller = new ThreadLocal<>();
+
+    OrderQueryJdbcTemplate(DataSource dataSource) {
+      super(dataSource);
+    }
+
+    <T> MeasuredResult<T> measure(Supplier<T> query) {
+      var queries = new ArrayList<String>();
+      queriesByCaller.set(queries);
+      try {
+        T result = query.get();
+        long count =
+            queries.stream()
+                .filter(
+                    sql ->
+                        sql.contains("FROM store_orders")
+                            || sql.contains("FROM order_items")
+                            || sql.contains("FROM refunds")
+                            || sql.contains("FROM checkouts WHERE buyer_id="))
+                .count();
+        return new MeasuredResult<>(result, count);
+      } finally {
+        queriesByCaller.remove();
+      }
+    }
+
+    @Override
+    public <T> T query(
+        String sql, PreparedStatementSetter parameters, ResultSetExtractor<T> extractor) {
+      var queries = queriesByCaller.get();
+      if (queries != null) queries.add(sql);
+      return super.query(sql, parameters, extractor);
+    }
+  }
+
+  private record MeasuredResult<T>(T result, long count) {}
 
   @Test
   void providerErrorsStopAfterFourAttemptsAndDoNotBlockOtherRefunds() throws Exception {
@@ -290,6 +379,8 @@ class FulfillmentHttpFlowTest {
     var existing = order();
     try (var merchant = session(seller)) {
       clock.set(Instant.parse("2026-10-13T14:59:59Z"));
+      // 12시간 이동으로 세션이 만료됐다. 수령 마감 경계 검증 전에 판매자 세션을 다시 만든다.
+      loginAgain(merchant, seller);
       assertThat(
               merchant
                   .post(
@@ -307,6 +398,8 @@ class FulfillmentHttpFlowTest {
                   .statusCode())
           .isEqualTo(200);
       clock.set(Instant.parse("2026-10-13T15:00:00Z"));
+      // 12시간 이동으로 세션이 만료됐다. 수령 마감 정각 경계 검증을 위해 판매자 세션을 다시 만든다.
+      loginAgain(merchant, seller);
       assertThat(
               merchant
                   .post(
@@ -384,7 +477,212 @@ class FulfillmentHttpFlowTest {
   void pickupCodesAreUniqueWithinStoreAndDate() {
     var first = order();
     var second = order();
-    assertThat(first.pickupCode()).matches("[0-9]{6}").isNotEqualTo(second.pickupCode());
+    assertThat(first.pickupCode()).matches("[0-9]{4}").isNotEqualTo(second.pickupCode());
+    assertThat(second.pickupCode()).matches("[0-9]{4}");
+  }
+
+  @Test
+  void withdrawalScrubsAccountAndCartButReservesIdAndRejectsAllSessions() throws Exception {
+    long buyerId = accounts.current(buyer).id();
+    checkout.put(buyer, market, offer, 1);
+    try (var first = session(buyer);
+        var other = session(buyer);
+        var anonymous = new HttpSessionClient(port);
+        var merchant = session(seller)) {
+      String path = "/api/buyer/withdrawal", body = json(Map.of("password", "Pass1234!"));
+      anonymous.refreshCsrf();
+      assertThat(anonymous.post(path, body, "application/json", true).statusCode()).isEqualTo(401);
+      assertThat(merchant.post(path, body, "application/json", true).statusCode()).isEqualTo(403);
+      assertThat(first.post(path, body, "application/json", false).statusCode()).isEqualTo(403);
+      assertThat(first.post(path, "{}", "application/json", true).statusCode()).isEqualTo(400);
+      assertThat(
+              first
+                  .post(path, json(Map.of("password", "wrong")), "application/json", true)
+                  .statusCode())
+          .isEqualTo(400);
+      assertThat(checkout.cart(buyer).items()).hasSize(1);
+      assertThat(accounts.isActive(buyer)).isTrue();
+      assertThat(first.post(path, body, "application/json", true).statusCode()).isEqualTo(204);
+      assertThat(first.get("/api/auth/me").statusCode()).isEqualTo(401);
+      assertThat(other.get("/api/auth/me").statusCode()).isEqualTo(401);
+      assertThat(other.get("/api/buyer/cart").statusCode()).isEqualTo(401);
+      anonymous.refreshCsrf();
+      assertThat(anonymous.login(buyer, "Pass1234!").statusCode()).isEqualTo(401);
+      assertThat(accounts.loginIdAvailable(buyer)).isFalse();
+      assertThat(accounts.credentials(buyer)).isEmpty();
+      var row = jdbc.queryForMap("SELECT * FROM accounts WHERE id=?", buyerId);
+      assertThat(row.get("login_id")).isEqualTo(buyer);
+      assertThat(row.get("display_name")).isEqualTo("탈퇴회원");
+      assertThat(row.get("email").toString()).endsWith("@example.invalid");
+      assertThat(row.get("withdrawn_at")).isNotNull();
+      assertThat(row.get("contact_name")).isNull();
+      assertThat(row.get("contact_phone")).isNull();
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM cart_items WHERE buyer_id=?", Long.class, buyerId))
+          .isZero();
+      accounts.ensureDemoAccount(buyer, "Pass1234!", "구매자", buyer + "@example.com", "BUYER");
+      assertThat(accounts.isActive(buyer)).isFalse();
+    }
+  }
+
+  @Test
+  void withdrawalBlocksWaitingAndPendingRefundsAndPreservesCompletedTrade() throws Exception {
+    var existing = order();
+    try (var customer = session(buyer)) {
+      String path = "/api/buyer/withdrawal", body = json(Map.of("password", "Pass1234!"));
+      var waiting = customer.post(path, body, "application/json", true);
+      assertThat(waiting.statusCode()).isEqualTo(409);
+      assertThat(customer.json(waiting).get("code").asString()).isEqualTo("WITHDRAWAL_BLOCKED");
+      customer.post(
+          buyerPath(existing.id()) + "/cancellations",
+          cancel("before-withdrawal", "GENERAL"),
+          "application/json",
+          true);
+      long refund = refundId(existing.id());
+      for (String status : java.util.List.of("PENDING", "NEEDS_ATTENTION")) {
+        jdbc.update("UPDATE refunds SET status=? WHERE id=?", status, refund);
+        assertThat(customer.post(path, body, "application/json", true).statusCode()).isEqualTo(409);
+      }
+      jdbc.update(
+          "UPDATE refunds SET status='COMPLETED',completed_at=? WHERE id=?",
+          java.sql.Timestamp.from(clock.instant()),
+          refund);
+      assertThat(customer.post(path, body, "application/json", true).statusCode()).isEqualTo(204);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM store_orders WHERE id=?", Long.class, existing.id()))
+          .isEqualTo(1);
+      assertThat(jdbc.queryForObject("SELECT status FROM refunds WHERE id=?", String.class, refund))
+          .isEqualTo("COMPLETED");
+    }
+  }
+
+  @Test
+  void withdrawalBlocksPendingCheckoutAndAllowsNoShowAtExactEnd() throws Exception {
+    var cart = checkout.put(buyer, market, offer, 1);
+    checkout.start(buyer, "withdraw-pending", cart.version(), "DELAY");
+    try (var customer = session(buyer)) {
+      String path = "/api/buyer/withdrawal", body = json(Map.of("password", "Pass1234!"));
+      assertThat(customer.post(path, body, "application/json", true).statusCode()).isEqualTo(409);
+      clock.set(Instant.parse("2026-10-13T03:00:30Z"));
+      checkout.start(buyer, "withdraw-pending", cart.version(), "DELAY");
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT status FROM checkouts WHERE request_key=? AND buyer_id=?",
+                  String.class,
+                  "withdraw-pending",
+                  accounts.current(buyer).id()))
+          .isEqualTo("CONFIRMED");
+      clock.set(Instant.parse("2026-10-13T09:00:00Z"));
+      // 6시간 이동으로 세션이 만료됐다. 탈퇴 boundary 검증 전에 구매자 세션을 다시 만든다.
+      loginAgain(customer, buyer);
+      assertThat(customer.post(path, body, "application/json", true).statusCode()).isEqualTo(204);
+    }
+  }
+
+  @Test
+  void newAndLegacyPickupCodesRetainLeadingZeroAndRejectFiveDigits() throws Exception {
+    var fresh = order();
+    var legacy = order();
+    jdbc.update("UPDATE store_orders SET pickup_code='000042' WHERE id=?", legacy.id());
+    jdbc.update("UPDATE store_orders SET pickup_code='0042' WHERE id=?", fresh.id());
+    clock.set(Instant.parse("2026-10-13T05:00:00Z"));
+    try (var merchant = session(seller)) {
+      assertThat(
+              merchant
+                  .post(
+                      sellerPath(fresh.id()) + "/pickup",
+                      json(Map.of("code", "00042")),
+                      "application/json",
+                      true)
+                  .statusCode())
+          .isEqualTo(409);
+      assertThat(
+              merchant
+                  .post(
+                      sellerPath(fresh.id()) + "/pickup",
+                      json(Map.of("code", "0042")),
+                      "application/json",
+                      true)
+                  .statusCode())
+          .isEqualTo(200);
+      assertThat(
+              merchant
+                  .post(
+                      sellerPath(legacy.id()) + "/pickup",
+                      json(Map.of("code", "000042")),
+                      "application/json",
+                      true)
+                  .statusCode())
+          .isEqualTo(200);
+    }
+    try (var customer = session(buyer)) {
+      assertThat(
+              customer
+                  .post(
+                      "/api/buyer/withdrawal",
+                      json(Map.of("password", "Pass1234!")),
+                      "application/json",
+                      true)
+                  .statusCode())
+          .isEqualTo(204);
+    }
+  }
+
+  @Test
+  void concurrentWithdrawalAndCheckoutNeverLeaveTradeOnWithdrawnBuyer() throws Exception {
+    var cart = checkout.put(buyer, market, offer, 1);
+    long buyerId = accounts.current(buyer).id();
+    try (var first = session(buyer);
+        var second = session(buyer)) {
+      var withdrawing =
+          first.postAsync("/api/buyer/withdrawal", json(Map.of("password", "Pass1234!")));
+      var paying =
+          second.postAsync(
+              "/api/buyer/checkouts",
+              json(
+                  Map.of(
+                      "requestKey",
+                      "withdraw-race",
+                      "cartVersion",
+                      cart.version(),
+                      "mode",
+                      "SUCCESS")));
+      int withdrawalStatus = withdrawing.get(30, TimeUnit.SECONDS).statusCode();
+      int paymentStatus = paying.get(30, TimeUnit.SECONDS).statusCode();
+      if (withdrawalStatus == 204) {
+        assertThat(paymentStatus).isEqualTo(401);
+        assertThat(
+                jdbc.queryForObject(
+                    "SELECT count(*) FROM checkouts WHERE buyer_id=?", Long.class, buyerId))
+            .isZero();
+        assertThat(accounts.isActive(buyer)).isFalse();
+      } else {
+        assertThat(withdrawalStatus).isEqualTo(409);
+        assertThat(paymentStatus).isEqualTo(200);
+        assertThat(accounts.isActive(buyer)).isTrue();
+      }
+    }
+  }
+
+  @Test
+  void concurrentCartAdditionCannotRestoreWithdrawnBuyersCart() throws Exception {
+    long buyerId = accounts.current(buyer).id();
+    try (var first = session(buyer);
+        var second = session(buyer)) {
+      var withdrawing =
+          first.postAsync("/api/buyer/withdrawal", json(Map.of("password", "Pass1234!")));
+      var adding =
+          second.postAsync(
+              "/api/buyer/cart/items/" + offer, json(Map.of("marketId", market, "quantity", 1)));
+      assertThat(withdrawing.get(30, TimeUnit.SECONDS).statusCode()).isEqualTo(204);
+      assertThat(adding.get(30, TimeUnit.SECONDS).statusCode()).isIn(200, 401);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM cart_items WHERE buyer_id=?", Long.class, buyerId))
+          .isZero();
+    }
   }
 
   @Test
@@ -664,6 +962,75 @@ class FulfillmentHttpFlowTest {
   }
 
   @Test
+  void buyerEditsAndDeletesOnlyOwnOpenReports() throws Exception {
+    String path = "/api/buyer/stores/" + store + "/reports";
+    String closure = json(Map.of("type", "CLOSURE_SUSPECTED", "description", "영업 여부 확인 요청"));
+    String inactive = json(Map.of("type", "INACTIVE", "description", "장기 미운영 확인 요청"));
+    try (var customer = session(buyer);
+        var admin = session("fulfillment_admin")) {
+      long first =
+          customer.json(customer.post(path, closure, "application/json", true)).get("id").asLong();
+      long second =
+          customer.json(customer.post(path, inactive, "application/json", true)).get("id").asLong();
+      String firstPath = path + "/" + first, secondPath = path + "/" + second;
+
+      var edited =
+          customer.put(
+              secondPath,
+              json(Map.of("type", "LOCATION_ERROR", "description", "위치가 잘못 표시됩니다")),
+              true);
+      assertThat(edited.statusCode()).isEqualTo(200);
+      assertThat(customer.json(edited).get("type").asString()).isEqualTo("LOCATION_ERROR");
+      assertThat(customer.json(edited).get("description").asString()).contains("위치");
+
+      assertThat(
+              customer
+                  .put(
+                      secondPath,
+                      json(Map.of("type", "CLOSURE_SUSPECTED", "description", "중복 유형")),
+                      true)
+                  .statusCode())
+          .isEqualTo(409);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT type FROM store_reports WHERE id=?", String.class, second))
+          .isEqualTo("LOCATION_ERROR");
+
+      assertThat(customer.put(path + "/999999", closure, true).statusCode()).isEqualTo(404);
+      assertThat(
+              admin
+                  .patch(
+                      "/api/admin/store-reports/" + first,
+                      json(Map.of("status", "REVIEWING")),
+                      true)
+                  .statusCode())
+          .isEqualTo(204);
+      assertThat(customer.put(firstPath, closure, true).statusCode()).isEqualTo(409);
+      assertThat(customer.delete(firstPath, true).statusCode()).isEqualTo(409);
+
+      assertThat(customer.delete(secondPath, true).statusCode()).isEqualTo(204);
+      assertThat(
+              jdbc.queryForObject(
+                  "SELECT count(*) FROM store_reports WHERE id=?", Long.class, second))
+          .isZero();
+      var afterDelete =
+          customer.post(
+              path,
+              json(Map.of("type", "LOCATION_ERROR", "description", "재접수")),
+              "application/json",
+              true);
+      assertThat(customer.json(afterDelete).get("id").asLong()).isNotEqualTo(second);
+
+      String outsider = "u" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+      accounts.ensureDemoAccount(outsider, "Pass1234!", "타인", outsider + "@example.com", "BUYER");
+      try (var otherClient = session(outsider)) {
+        assertThat(otherClient.put(secondPath, closure, true).statusCode()).isEqualTo(404);
+        assertThat(otherClient.delete(secondPath, true).statusCode()).isEqualTo(404);
+      }
+    }
+  }
+
+  @Test
   void suspensionHidesLastStoreMarketAndBlocksPendingPurchaseWhileKeepingExistingOrder()
       throws Exception {
     var existing = order();
@@ -819,6 +1186,18 @@ class FulfillmentHttpFlowTest {
     return client;
   }
 
+  /** 고정 Clock 이동으로 기존 access·유휴 기한이 지난 뒤 같은 사용자로 세션을 다시 만든다. */
+  private void loginAgain(HttpSessionClient client, String id) throws Exception {
+    client.clearAccessToken();
+    client.refreshCsrf();
+    assertThat(
+            client
+                .login(id, id.equals("fulfillment_admin") ? "Admin1234!" : "Pass1234!")
+                .statusCode())
+        .isEqualTo(200);
+    client.refreshCsrf();
+  }
+
   private static String json(Object value) {
     return new JsonMapper().writeValueAsString(value);
   }
@@ -937,8 +1316,11 @@ class FulfillmentHttpFlowTest {
           body = json(Map.of("code", order.pickupCode()));
       assertThat(merchant.post(path, body, "application/json", true).statusCode()).isEqualTo(409);
       clock.set(Instant.parse("2026-10-13T05:00:00Z"));
+      loginAgain(merchant, seller);
       assertThat(merchant.post(path, body, "application/json", true).statusCode()).isEqualTo(200);
       clock.set(Instant.parse("2026-10-13T09:00:00Z"));
+      // 6시간 이동으로 세션이 만료됐다. 탈퇴·수령 경계 검증 전에 세션을 다시 만든다.
+      loginAgain(merchant, seller);
       assertThat(merchant.post(path, body, "application/json", true).statusCode()).isEqualTo(200);
       String wrong = order.pickupCode().equals("000000") ? "000001" : "000000";
       assertThat(

@@ -1,3 +1,4 @@
+import { buyerHeaderAction } from "./buyerHeader";
 import { chooseBuyerMarket } from "./buyerMarket";
 import { expect, test } from "@playwright/test";
 import { installTestClock } from "./fixedTime";
@@ -18,7 +19,7 @@ test.describe("미리내 마켓 Phase 4.5 관리자·판매자·구매자 연계
   test("관리자 시장·매장·판매자 등록 -> 판매자 첫 비밀번호 변경 -> 상품 등록 및 당일 판매 공개 -> 구매자 시장 검색", async ({
     page,
   }) => {
-    test.setTimeout(60000);
+    test.setTimeout(90000);
 
     const adminLoginId = required("E2E_ADMIN_LOGIN_ID");
     const adminPassword = required("E2E_ADMIN_PASSWORD");
@@ -37,7 +38,13 @@ test.describe("미리내 마켓 Phase 4.5 관리자·판매자·구매자 연계
     await page.goto("/");
     await page.locator("#loginUserId").fill(adminLoginId);
     await page.locator("#loginPassword").fill(adminPassword);
+    // cold start에서도 로그인 응답을 정확히 기다린 뒤 화면 단언을 한다.
+    const adminLoginResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/auth/login") && response.request().method() === "POST",
+    );
     await page.locator("#btnLoginSubmit").click();
+    expect((await adminLoginResponse).status()).toBe(200);
 
     await expect(page.locator(".admin-workspace")).toBeVisible();
     await expect(page.locator(".admin-sidebar h1")).toHaveText("미리내 마켓 관리자");
@@ -97,9 +104,22 @@ test.describe("미리내 마켓 Phase 4.5 관리자·판매자·구매자 연계
     await page.locator("#confirmPassword").fill(sellerNewPassword);
     await page.locator("#btnChangePassword").click();
 
-    // 비밀번호 변경 성공 후 판매자 본인 매장 작업 공간으로 전환 확인
+    // 비밀번호 변경은 모든 기기의 기존 토큰을 폐기한다. 현재 세션이 종료되고 로그인 화면으로 돌아가므로
+    // 새 비밀번호로 다시 로그인한 뒤 매장 업무를 이어간다.
+    await expect(page.locator("#heading-login")).toBeVisible();
+    await page.unroute("**/api/auth/me");
+
+    await page.locator("#loginUserId").fill(sellerLoginId);
+    await page.locator("#loginPassword").fill(sellerNewPassword);
+    const sellerReloginResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/auth/login") && response.request().method() === "POST",
+    );
+    await page.locator("#btnLoginSubmit").click();
+    expect((await sellerReloginResponse).status()).toBe(200);
     await expect(page.locator("#heading-seller-store")).toHaveText(storeName);
     await expect(page.getByRole("button", { name: "상품 추가", exact: true })).toBeVisible();
+
     await page.unroute("**/api/auth/me");
 
     // 3. 판매자 상품 등록 및 당일 판매 공개
@@ -144,9 +164,11 @@ test.describe("미리내 마켓 Phase 4.5 관리자·판매자·구매자 연계
     await expect(page.locator("#heading-market")).toBeVisible();
 
     // 새로 등록된 시장 선택 후 상품 검색
-    const marketOption = page.locator("#marketSelect option").filter({ hasText: marketName });
-    const marketOptionValue = await marketOption.getAttribute("value");
-    await chooseBuyerMarket(page, marketOptionValue!);
+    await page.locator("#buyerInputMarketName").fill(marketName);
+    await page.locator("#btnSearchMarketName").click();
+    const marketChoice = page.getByRole("button", { name: new RegExp(marketName) });
+    const marketValue = await marketChoice.getAttribute("data-market-id");
+    await chooseBuyerMarket(page, marketValue!);
     await page.locator("#productSearch").fill(productName);
     await page.getByRole("button", { name: "상품 검색", exact: true }).click();
 
@@ -156,8 +178,8 @@ test.describe("미리내 마켓 Phase 4.5 관리자·판매자·구매자 연계
     await expect(offerCard.locator(".offer-price")).toContainText("5,000");
 
     // 구매자 로그아웃
-    await page.getByRole("button", { name: "내 계정", exact: true }).click();
-    await page.locator("#btnLogout").click();
+    await buyerHeaderAction(page, "내 계정");
+    await buyerHeaderAction(page, "로그아웃");
     await expect(page.locator("#heading-login")).toBeVisible();
   });
 
@@ -295,13 +317,15 @@ test("관리자 메뉴 전환은 기존 본문과 크기를 유지하고 실패�
   const baseHeight = await page.evaluate(() => {
     const main = document.querySelector(".main-viewport");
     const footer = document.querySelector(".app-footer");
-    if (!main || !footer) throw new Error("앱 레이아웃이 없습니다.");
+    const header = document.querySelector(".app-header");
+    if (!main || !footer || !header) throw new Error("앱 레이아웃이 없습니다.");
     const style = getComputedStyle(main);
     return (
       innerHeight -
       parseFloat(style.paddingTop) -
       parseFloat(style.paddingBottom) -
-      footer.getBoundingClientRect().height
+      footer.getBoundingClientRect().height -
+      header.getBoundingClientRect().height
     );
   });
 

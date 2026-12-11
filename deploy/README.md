@@ -1,0 +1,10 @@
+# Internal web-demo delivery
+
+A push or merge to main deploys the exact current main commit automatically once both backend and frontend push CI workflows pass. Pull requests, failed checks, and superseded commits do not deploy. It creates no public port and needs no Cloudflare change. PostgreSQL, Redis, and the existing PostgreSQL/upload volumes are left alone. This is an internal demo, with simulated payments only.
+
+1. Review and merge this change to main; wait for backend and frontend CI.
+2. Create the GitHub environment **web-demo**. Restrict deployments to **main**. Add required reviewers if appropriate.
+3. Set the environment variable **INSTABOX_MACHINE_ID** to the existing web-demo machine ID. Set the environment secret **INSTABOX_API_KEY** using a separate key with only the permission needed to execute commands in the demo account. Do not reuse the Hermes credential or copy any key into a file, commit or chat. The key permits remote command execution; rotate it if exposed.
+4. Watch **Deploy internal demo** in Actions after the two main checks pass. If credentials were not ready on the first run, or if you need to deploy the current main again, use **Run workflow → main**. The server-side release skips reactivation for a commit already running and verifies its health.
+
+The machine must already contain the existing demo bootstrap and its server-only `.env` under `/data/mirinae-preview-631cad/deploy`. Never check in that file. The script stages commit-tagged images before replacing the API and web containers; it checks loopback HTML and Spring health and attempts to restore the previous API/web images on activation failure. Keep the bootstrap images and prior releases for rollback. This does not reverse database migrations; before adding any, plan backup and application/schema compatibility separately. If the host or command connection fails during deployment, inspect machine state, active images, and health before rerunning. There is no automatic retry or lifecycle change.

@@ -1,0 +1,42 @@
+name: mirinae-preview-631cad
+services:
+  postgres:
+    image: postgres:17.10
+    environment:
+      POSTGRES_DB: mirinae
+      POSTGRES_USER: mirinae
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?required}
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mirinae", "-d", "mirinae"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+  api:
+    image: mirinae-internal-api:${MIRINAE_IMAGE_TAG:?required}
+    build: {context: .., dockerfile: deploy/Api.Dockerfile}
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/mirinae
+      DB_USERNAME: mirinae
+      DB_PASSWORD: ${DB_PASSWORD:?required}
+      REDIS_HOST: redis
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?required}
+      AUTH_PUBLIC_BASE_URL: ${AUTH_PUBLIC_BASE_URL:?required}
+      AUTH_COOKIE_SECURE: "true"
+      SPRING_PROFILES_ACTIVE: demo
+      PRODUCT_IMAGE_ROOT: /uploads
+    volumes: ["uploads:/uploads"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+  web:
+    image: mirinae-internal-web:${MIRINAE_IMAGE_TAG:?required}
+    build: {context: .., dockerfile: deploy/Web.Dockerfile}
+    ports: ["127.0.0.1:18080:8080"]
+    depends_on: [api]
+volumes:
+  pg: {}
+  uploads: {}

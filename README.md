@@ -23,6 +23,8 @@ Java 21 · Spring Boot 4.1.1 백엔드와 React · TypeScript · Vite 프런트�
 
 ## 실행
 
+InstaBox 내부 데모 배포는 [배포 안내](deploy/README.md)를 따른다.
+
 JDK 21과 Linux 컨테이너를 실행할 수 있는 Docker 엔진이 필요하다. 첫 실행에는 Gradle 의존성과 PostgreSQL·Redis 이미지를 내려받는 인터넷 연결이 필요하다. 시스템 Gradle은 사용하지 않는다. 서버 실행 전 서명 키를 환경에 설정한다. 아래 예시는 로컬 프로세스용 키를 생성하며 재생성하면 기존 토큰은 무효가 된다. 키를 출력하거나 파일로 저장하지 않는다.
 
 ```powershell

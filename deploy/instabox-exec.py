@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 def main():
     machine = os.getenv("INSTABOX_MACHINE_ID", "")
     key = os.getenv("INSTABOX_API_KEY", "")
-    sha = os.getenv("GITHUB_SHA", "")
+    sha = os.getenv("MIRINAE_DEPLOY_SHA", "")
     if not re.fullmatch(r"m_[A-Za-z0-9]+", machine) or not key:
         sys.exit("Set web-demo's INSTABOX_MACHINE_ID variable and INSTABOX_API_KEY secret.")
     if not re.fullmatch(r"[a-f0-9]{40}", sha):

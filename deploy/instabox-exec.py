@@ -18,8 +18,8 @@ def main():
         sys.exit("Missing or invalid GitHub commit SHA.")
     script = Path(__file__).with_name("release.sh").read_text(encoding="utf-8")
     payload = json.dumps({
-        "argv": ["bash", "-s", "--", sha],
-        "stdin": script,
+        # Keep script source separate from stdin: a child process can consume stdin.
+        "argv": ["bash", "-c", script, "mirinae-release", sha],
         "timeoutSeconds": 600,
         "noHistory": True,
     }).encode("utf-8")

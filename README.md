@@ -49,7 +49,7 @@ Vite는 `/api`, `/media`, `/actuator` 요청을 기본 백엔드 `http://127.0.0
 
 <a id="주문-취소수령모의-환불-및-매장-제보-phase-5"></a>
 
-독립 시연 환경에서 모의 환불 실패(일시 오류·지속 실패·응답 유실)를 재현하려면 [시연·복구 안내](docs/DEMO.md)에 따라 `--mirinae.refund.mode`에 `TRANSIENT_FAILURE`·`PERMANENT_FAILURE`·`LOST_RESPONSE` 중 하나를 지정해 백엔드를 실행한다.
+모의 환불 오류를 재현하는 방법은 [시연 안내의 예외 흐름](docs/DEMO.md#재현할-예외-흐름)을 따른다.
 
 ### 선택 설정
 
